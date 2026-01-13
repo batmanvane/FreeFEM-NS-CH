@@ -34,6 +34,12 @@ include "include_postProc.idp"
 // Reference L = 0.125 mm, muw = 8.9e-4 Pa s, rhow = 1000 kg/m3, mug = 1.85e-5, rhog = 1.18 kg/m3, sigma = 0.072 N/m
 // Ca = muw*U/sigma = 0.1 -> Uref = 8.09 m/s, Tref = L/U = 0.01545 ms
 
+// Domain extent (use 0.125 mm as reference length scale)
+real xmin = -4.15;
+real xmax =  4.15;
+real ymin =  0.0;
+real ymax =  3.85;
+
 // Impact velocity [m/s]
 real Uimp = 2.0;
 
@@ -48,15 +54,33 @@ real Pe  = 7.116318;      // Small Pe number - seems that I need more non-lin it
 real Re  = 907.4;
 real mu2 = 1.812e-2;
 real rho2= 1.206e-3;
-real thE = 112.0/180.0*pi;
+real thE = 153.4/180.0*pi; // SP-FNS contact angle (Sun et al. 2021)
 real mufa= 79.96;
 real mufr= 79.96;
 
-// Domain extent (use 0.125 mm as reference length scale)
-real xmin = -4.15;
-real xmax =  4.15;
-real ymin =  0.0;
-real ymax =  3.85;
+// Thermal Parameters (Sun et al. 2021)
+real Tm   = 273.15;   // Melting temperature [K]
+real Tinf = 263.15;   // Ambient temperature [K] (-10 C)
+real Tdrop= 275.15;   // Initial drop temperature [K] (2 C)
+real Twall= 288.15;   // Heated wall target [K] (15 C)
+real Lf   = 3.34e5;   // Latent heat of fusion [J/kg]
+real Cpw  = 4180.0;   // Cp water [J/kg K]
+real Cpa  = 1004.0;   // Cp air [J/kg K]
+real kw   = 0.6;      // Conductivity water [W/m K]
+real ka   = 0.026;    // Conductivity air [W/m K]
+real rhoW = 1000.0;   // Density water [kg/m3]
+real Uref = 8.09;     // Reference velocity [m/s]
+real Lref = 1.25e-4;  // Reference length [m]
+
+// Anti-icing parameters
+// real qHeat = 7000.0;  // Heat flux [W/m2] (0.7 W/cm2)
+real qHeat = 30000.0;  // Heat flux [W/m2] (3.0 W/cm2)
+real xHeatL= xmin + 0.1*(xmax-xmin); // Heating zone (10% chord)
+
+// Non-dimensional thermal groups
+real PeT = (rhoW * Cpw * Uref * Lref) / kw; 
+real CoeffFlux = 1.0 / (rhoW * Cpw * Uref);
+real dTm = 1.0; // Smoothing width for phase change [K]
 
 // Parameters of the rough surface
 real ph = 0.16;   // height
@@ -80,6 +104,7 @@ real mGrw  = 1.2;  // Growth rate of the mesh elements
 
 // Other parameters, time step, duration, save, tolerances, etc.
 real dt    = 0.002;
+real dt    = 0.0005;
 real tfin  = 10.0;
 real tout  = 0.02;
 int  dref  = 50; // Number of time-steps between mesh adaption
@@ -134,12 +159,21 @@ fespace FLh (Th,[P2,P2,P1],periodic=[[2,y],[4,y]]);
 FLh [u,v,p], [uu,vv,pp], [uO,vO,pO];
 Ph2 str, vstr;
 PFh1 [fi,c], [fifi,cc], [fiO,cO];
+Ph1 T, TO, wT; // Temperature field
 
 // Define density and viscosity as functions of phase field variable, always centered in time
 func rho = (c >=-1.0)*(c <=1.0)*0.5*(c +1-rho2*(c -1)) + (c <-1.0)*rho2 + (c >1.0);
 func rhoO= (cO>=-1.0)*(cO<=1.0)*0.5*(cO+1-rho2*(cO-1)) + (cO<-1.0)*rho2 + (cO>1.0);
 func mu  = (c >=-1.0)*(c <=1.0)*0.5*(c +1-mu2* (c -1)) + (c <-1.0)*mu2  + (c >1.0);
 func muO = (cO>=-1.0)*(cO<=1.0)*0.5*(cO+1-mu2* (cO-1)) + (cO<-1.0)*mu2  + (cO>1.0);
+
+// Thermal properties and Brinkman penalization
+func kCond = (c >=-1.0)*(c <=1.0)*0.5*(c +1-(ka/kw)*(c -1)) + (c <-1.0)*(ka/kw) + (c >1.0);
+func CpVal = (c >=-1.0)*(c <=1.0)*0.5*(c +1-(Cpa/Cpw)*(c -1)) + (c <-1.0)*(Cpa/Cpw) + (c >1.0);
+// Apparent Heat Capacity (Non-dimensionalized)
+func CpEff = CpVal + (Lf/Cpw) * exp(-(T-Tm)^2/(dTm^2)) / (sqrt(pi)*dTm) * (c > -0.5);
+// Ice Penalization (Brinkman)
+func alphaIce = 1.0e6 * (0.5*(1.0 - tanh((T-Tm)/0.5))) * (0.5*(c+1.0));
 
 // Define individual contact line frictions for advancing and receding lines
 real[int] xibot(2), xibot2(2);
@@ -149,10 +183,11 @@ func muf = mufa;
 // Compilation of macros
 // Mesh adaptation and destruction of the old mesh
 macro getAdaptMesh()
-Th = adaptmesh(Th,c,hmin=1.0/(n*refI),hmax=1.0/n,iso=true,ratio=mGrw,err=0.001,nbvx=1e8,periodic=[[2,y],[4,y]]);
+Th = adaptmesh(Th,c,T,hmin=1.0/(n*refI),hmax=1.0/n,iso=true,ratio=mGrw,err=0.001,nbvx=1e8,periodic=[[2,y],[4,y]]);
 [uu,vv,pp] = [0,0,0]; [fifi,cc]  = [0,0];
 [u,v,p]    = [u,v,p]; [uO,vO,pO] = [uO,vO,pO];
 [fi,c] = [fi,c]; [fiO,cO] = [fiO,cO];
+T = T; TO = TO;
 // EOM
 // Macro for non-linear solutions
 macro solveNonLinPFeq()
@@ -162,6 +197,10 @@ cout << "PF done ";
 macro solveNonLinNSeq()
 NStokesExpl;
 cout << "NS done ";
+// EOM
+macro solveHeatEq()
+HeatDiffusion;
+cout << "Heat done ";
 // EOM
 // Macro for checking the maxmial CFL number
 real maxCFL;
@@ -257,19 +296,30 @@ problem eq12phasefield([fi,c],[fifi,cc],solver=sparsesolver,master=0)
     + int2d(Th)    (-cO*cc                              + dt*3/(4*sqrt(2))/Pe*(dx(fiO)*dx(cc)+dy(fiO)*dy(cc)) )
     + int1d(Th,1,3)( dt*c*(uO*N.x+vO*N.y)*cc );
 
+// Heat Equation
+problem HeatDiffusion(T, wT, solver=sparsesolver)
+    = int2d(Th)( rho * CpEff * T * wT / dt )
+    - int2d(Th)( rho * CpEff * TO * wT / dt )
+    + int2d(Th)( rho * CpEff * (u*dx(T) + v*dy(T)) * wT )
+    + int2d(Th)( (1.0/PeT) * kCond * (dx(T)*dx(wT) + dy(T)*dy(wT)) )
+    - int1d(Th, 1)( (x < xHeatL) * CoeffFlux * qHeat * wT )
+    + on(2, 3, 4, T=Tinf);
+
 // Navier-Stokes equations
 problem NStokesExpl([u,v,p],[uu,vv,pp],solver=sparsesolver,master=0)
     = int2d(Th)(   dt/Re*(-p + 2.0*mu*dx(u))*dx(uu) + dt/Re*mu*(dy(u)+dx(v))*dy(uu)
                  + dt/Re*(-p + 2.0*mu*dy(v))*dy(vv) + dt/Re*mu*(dx(v)+dy(u))*dx(vv)
                    - (dx(u)+dy(v))*pp - 1e-10*p*pp
                 + rho *( (u *uu+v *vv) + dt*(uO*dx(u )+vO*dy(u ))*uu + dt*(uO*dx(v )+vO*dy(v ))*vv
-                                       + dt*(u *dx(uO)+v *dy(uO))*uu + dt*(u *dx(vO)+v *dy(vO))*vv )  )
+                                       + dt*(u *dx(uO)+v *dy(uO))*uu + dt*(u *dx(vO)+v *dy(vO))*vv )
+                 + dt * alphaIce * (u*uu + v*vv) )
     + int2d(Th)(  rho *(-(uO*uu+vO*vv) - dt*(uO*dx(uO)+vO*dy(uO))*uu - dt*(uO*dx(vO)+vO*dy(vO))*vv )
                  - 3/(2*sqrt(2))*dt*fiO*(dx(cO)*uu+dy(cO)*vv)/(Cn*Ca*Re) )
     + on(1,3,u=0,v=0);
                
 // Initialisation
 [fi,c] = [0,initC];
+T = Tinf + (Tdrop - Tinf) * (c+1.0)/2.0; TO = T;
 // Initial mesh adaptation
 getAdaptMesh
 // Reinitialise the function, since it has a known value, adapt mesh again
@@ -291,6 +341,7 @@ lineProbeSave(-4.0,-0.5,4.0,0.5,600,Th,c,"sample_c.txt")
 // Remaining initialisation
 uO[] = u[];
 fiO[] = fi[];
+TO[] = T[];
 
 cout << cTh << endl;
 
@@ -302,13 +353,14 @@ if(bNew==1)
     nAout=0; nAdapt=0; nRest=0;
     curt=0.0;
     // save output in VTK format
-    savevtk("data/out_"+nAout+".vtk",Th,[u,v],p,c,fi,rho,mu,str,dataname="velocity pressure cvar phivar rho mu str");
+    savevtk("data/out_"+nAout+".vtk",Th,[u,v],p,c,fi,rho,mu,str,T,dataname="velocity pressure cvar phivar rho mu str T");
     // save the data in FF++ format
     savemesh(Th,"data/out_"+nAout+".msh");
     {
     ofstream resfile("data/out_"+nAout+".dat");
     resfile << u[];
     resfile << fi[];
+    resfile << T[];
     }
     nAout++;
     // Prepare the statistics file (text file with drop displacement, angles)
@@ -332,6 +384,7 @@ else if(bNew==0)
     ifstream resdat("data/out_"+nAout+".dat");
     resdat >> uO[];
     resdat >> fiO[];
+    resdat >> TO[];
     nAout++;
     // Process statistics file
     exec("mv stats.txt stats_old.txt");
@@ -384,12 +437,14 @@ while(maxCFL > 1e-4)
         solveNonLinPFeq
         cout << " ";
         solveNonLinNSeq
+        solveHeatEq
         cout << endl << "    Mesh adpt 2, ";
         getAdaptMesh
         getMaxVN
         solveNonLinPFeq
         cout << " ";
         solveNonLinNSeq
+        solveHeatEq
         cout << ", " << maxVN << endl;
         nAdapt++;
         //plot(Th);
@@ -404,6 +459,8 @@ while(maxCFL > 1e-4)
     // Prepare for and solve NS equations
     cout << " ";
     solveNonLinNSeq
+    cout << " ";
+    solveHeatEq
     getMaxCFL
     plot(c,fill=1,value=1);    
     //getInterfGeom
@@ -430,12 +487,13 @@ while(maxCFL > 1e-4)
            + int1d(Th,1,2,3,4)( (-v*N.x+u*N.y)*vstr ) // No-slip gives zero-derivative
            + int2d(Th)( (dx(v) - dy(u))*vstr );
         // save output in VTK format
-        savevtk("data/out_"+nAout+".vtk",Th,[u,v],p,c,fi,rho,mu,str,dataname="velocity pressure cvar phivar rho mu str");
+        savevtk("data/out_"+nAout+".vtk",Th,[u,v],p,c,fi,rho,mu,str,T,dataname="velocity pressure cvar phivar rho mu str T");
         // save the data in FF++ format
         savemesh(Th,"data/out_"+nAout+".msh");
         ofstream resfile("data/out_"+nAout+".dat");
         resfile << u[];
         resfile << fi[];
+        resfile << T[];
         ofstream restxt("data/restart.txt");
         restxt << nAout << endl; restxt << nAdapt << endl;
         restxt << curt << endl; 
@@ -448,7 +506,7 @@ while(maxCFL > 1e-4)
         // plot(u,fill=1,value=1);
     }
     // Prepare for the next time step
-    uO[] = u[]; fiO[] = fi[]; dxOld = dxNew;
+    uO[] = u[]; fiO[] = fi[]; TO[] = T[]; dxOld = dxNew;
     nAdapt++;
     // plot(fi,fill=1,value=1);
     plot(c,fill=1,value=1);
@@ -462,10 +520,11 @@ ofstream flag("simdone");
 flag << 1 << endl;
 cout << " Saving final data to file!" << endl;
 // save output in VTK format
-savevtk("data/out_Final.vtk",Th,[u,v],p,c,fi,rho,mu,str,dataname="velocity pressure cvar phivar rho mu str");
+savevtk("data/out_Final.vtk",Th,[u,v],p,c,fi,rho,mu,str,T,dataname="velocity pressure cvar phivar rho mu str T");
 // save the data in FF++ format
 savemesh(Th,"data/out_Final.msh");
 ofstream resfile("data/out_Final.dat");
 resfile << u[];
 resfile << fi[];
+resfile << T[];
 }
